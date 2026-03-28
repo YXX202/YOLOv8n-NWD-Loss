@@ -128,8 +128,42 @@ class BboxLoss(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute IoU and DFL losses for bounding boxes."""
         weight = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
+        # ------------------- 🚀 加入你的专属 NWD Loss 模块 🚀 -------------------
+        # 1. 依然保留并计算基础的 CIoU
         iou = bbox_iou(pred_bboxes[fg_mask], target_bboxes[fg_mask], xywh=False, CIoU=True)
-        loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+
+        # 2. 准备 NWD 所需的预测框 (pb) 和 真实框 (tb)
+        pb = pred_bboxes[fg_mask]
+        tb = target_bboxes[fg_mask]
+
+        # 拆解出左上角和右下角坐标 (x1, y1, x2, y2)
+        pb_x1, pb_y1, pb_x2, pb_y2 = pb.chunk(4, -1)
+        tb_x1, tb_y1, tb_x2, tb_y2 = tb.chunk(4, -1)
+
+        # 计算两者的中心点坐标 (cx, cy) 和 宽高 (w, h)
+        pb_cx, pb_cy = (pb_x1 + pb_x2) / 2, (pb_y1 + pb_y2) / 2
+        pb_w, pb_h = pb_x2 - pb_x1, pb_y2 - pb_y1
+
+        tb_cx, tb_cy = (tb_x1 + tb_x2) / 2, (tb_y1 + tb_y2) / 2
+        tb_w, tb_h = tb_x2 - tb_x1, tb_y2 - tb_y1
+
+        # 计算 2D 坐标系下的 Wasserstein 距离的平方 (W2^2)
+        center_dist = (pb_cx - tb_cx) ** 2 + (pb_cy - tb_cy) ** 2
+        wh_dist = ((pb_w - tb_w) ** 2 + (pb_h - tb_h) ** 2) / 4
+        wasserstein_2 = center_dist + wh_dist
+
+        # 将 W2 距离转化为 NWD 相似度 (0到1之间)
+        # constant=12.8 是 NWD 论文的默认超参数，代表数据集的特征常数
+        nwd = torch.exp(-torch.sqrt(wasserstein_2 + 1e-7) / 12.8)
+
+        # 3. 计算混合 Loss (Alpha=0.5，即 CIoU 和 NWD 各占一半贡献)
+        alpha = 0.5
+        loss_ciou_pure = ((1.0 - iou) * weight).sum() / target_scores_sum
+        loss_nwd_pure = ((1.0 - nwd.squeeze()) * weight).sum() / target_scores_sum
+
+        # 将融合后的 Loss 赋值回原变量，无缝骗过外层网络的其他机制
+        loss_iou = alpha * loss_ciou_pure + (1 - alpha) * loss_nwd_pure
+        # ----------------------------------------------------------------------
 
         # DFL loss
         if self.dfl_loss:
