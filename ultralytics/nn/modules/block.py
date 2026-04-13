@@ -2075,8 +2075,9 @@ class RealNVP(nn.Module):
         z, log_det = self.backward_p(x)
         return self.prior.log_prob(z) + log_det
 
+
 # ==========================================
-# 自定义 DCNv2 模块 (Deformable Convolution)
+# 1. 自定义 DCNv2 核心模块 (已打入连续性内存补丁)
 # ==========================================
 class DCNv2(nn.Module):
     def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1, groups=1, act=True):
@@ -2102,14 +2103,23 @@ class DCNv2(nn.Module):
         self.bn = nn.BatchNorm2d(out_channels)
         self.act = nn.SiLU() if act is True else (act if isinstance(act, nn.Module) else nn.Identity())
 
+    # ⭐ 连续性补丁在这里！它是属于 DCNv2 的！
     def forward(self, x):
         out = self.offset_mask_conv(x)
         o1, o2, mask = torch.chunk(out, 3, dim=1)
         offset = torch.cat((o1, o2), dim=1)
         mask = torch.sigmoid(mask)
-        x = torchvision.ops.deform_conv2d(x, offset, self.weight, self.bias,
+
+        # 🚀 救命补丁：强制内存连续
+        x = x.contiguous()
+        offset = offset.contiguous()
+        mask = mask.contiguous()
+        weight = self.weight.contiguous()
+
+        x = torchvision.ops.deform_conv2d(x, offset, weight, self.bias,
                                           stride=self.stride, padding=self.padding, mask=mask)
         return self.act(self.bn(x))
+
 
 class Bottleneck_DCN(nn.Module):
     def __init__(self, c1, c2, shortcut=True, g=1, k=(3, 3), e=0.5):
@@ -2122,6 +2132,7 @@ class Bottleneck_DCN(nn.Module):
     def forward(self, x):
         return x + self.cv2(self.cv1(x)) if self.add else self.cv2(self.cv1(x))
 
+
 class C2f_DCN(nn.Module):
     def __init__(self, c1, c2, n=1, shortcut=False, g=1, e=0.5):
         super().__init__()
@@ -2130,6 +2141,7 @@ class C2f_DCN(nn.Module):
         self.cv2 = Conv((2 + n) * self.c, c2, 1)
         self.m = nn.ModuleList(Bottleneck_DCN(self.c, self.c, shortcut, g, k=(3, 3), e=1.0) for _ in range(n))
 
+    # ⭐ 这是 C2f_DCN 原本的 forward，刚才你不小心把它覆盖了
     def forward(self, x):
         y = list(self.cv1(x).chunk(2, 1))
         y.extend(m(y[-1]) for m in self.m)
